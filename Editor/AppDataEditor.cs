@@ -16,7 +16,13 @@ namespace Yvsim.AppData.Editor
         protected override void BuildInspector(InspectorContent content)
         {
             content.Exclude("data");
+            if (AppData.IsBusy)
+            {
+                content.Message("AppData 正在转换数据，请等待完成或取消后再编辑。");
+                return;
+            }
             SerializedProperty data = serializedObject.FindProperty("data");
+            if (data == null) return;
             content.Group("app-data", "全局数据", group =>
             {
                 group.Message("支持：带 [Serializable] 的具体、非泛型普通数据类，每种类型保留一份。\n"
@@ -60,9 +66,7 @@ namespace Yvsim.AppData.Editor
 
             var menu = new GenericMenu();
             foreach (Type type in TypeCache.GetTypesWithAttribute<AppDataMenuAttribute>()
-                .Where(type => type.IsSerializable && type.IsClass && !type.IsAbstract && !type.IsGenericType
-                    && type.IsVisible && !typeof(UnityEngine.Object).IsAssignableFrom(type)
-                    && !typeof(Delegate).IsAssignableFrom(type)
+                .Where(type => AppDataJson.IsDataClass(type) && type.IsVisible
                     && type.GetConstructor(Type.EmptyTypes) != null)
                 .OrderBy(type => type.FullName))
             {
@@ -87,7 +91,7 @@ namespace Yvsim.AppData.Editor
         /// <param name="type">用户在添加菜单中选择的数据类。</param>
         private void AddData(Type type)
         {
-            if (this == null || target == null)
+            if (this == null || target == null || AppData.IsBusy)
                 return;
             object value;
             try
@@ -117,6 +121,7 @@ namespace Yvsim.AppData.Editor
         /// <param name="index">需要移除的数据位置，从 0 开始。</param>
         private void RemoveData(int index)
         {
+            if (AppData.IsBusy) return;
             serializedObject.Update();
             SerializedProperty data = serializedObject.FindProperty("data");
             if (index < 0 || index >= data.arraySize)

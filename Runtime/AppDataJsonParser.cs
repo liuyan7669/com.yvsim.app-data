@@ -1,5 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.Serialization;
 using System.Globalization;
 using System.IO;
 using System.Text;
@@ -17,7 +20,6 @@ namespace Yvsim.AppData
 
         private readonly string json;
         internal int Position { get; private set; }
-        internal int NodeCount { get; private set; }
         internal object Value { get; private set; }
 
         internal AppDataJsonParser(string json)
@@ -26,24 +28,36 @@ namespace Yvsim.AppData
             this.json = json;
         }
 
-        internal IEnumerable<int> Read()
+        internal IEnumerable<int> Read(Type target = null)
         {
-            foreach (int step in ReadValue(0)) yield return step;
+            foreach (int step in ReadValue(0, target)) yield return step;
             foreach (int step in WhiteSpace()) yield return step;
             if (Position != json.Length) throw Invalid("末尾存在多余内容");
         }
 
-        private IEnumerable<int> ReadValue(int depth)
+        private IEnumerable<int> ReadValue(int depth, Type target)
         {
-            if (depth > 128) throw Invalid("嵌套层数超过 128");
-            NodeCount++;
+            if (depth > AppDataJson.MaxDepth) throw Invalid("嵌套层数超过 128");
             yield return 0;
             foreach (int step in WhiteSpace()) yield return step;
             char token = Peek();
+            // 外层格式允许任意字段顺序。内层在读取时直接填充已知类型，不保留整棵中间树。
+            if (target != null && token != 'n')
+            {
+                bool sequence = target.IsArray || target.IsGenericType;
+                bool numeric = target.IsEnum || target.IsPrimitive && target != typeof(bool);
+                bool valid = sequence ? token == '[' : target == typeof(string) ? token == '"'
+                    : target == typeof(bool) ? token == 't' || token == 'f'
+                    : numeric ? token == '-' || Digit(token) : token == '{';
+                if (!valid) throw Invalid("字段类型不匹配：" + target.FullName);
+            }
             if (token == '{')
             {
                 Position++;
-                var members = new Dictionary<string, object>(StringComparer.Ordinal);
+                var members = target == null ? new Dictionary<string, object>(StringComparer.Ordinal) : null;
+                var names = target == null ? null : new HashSet<string>(StringComparer.Ordinal);
+                object instance = target == null ? null : CreateInstance(target);
+                if (target != null && instance == null) throw Invalid("无法创建 " + target.FullName);
                 foreach (int step in WhiteSpace()) yield return step;
                 if (Peek() != '}')
                 {
@@ -54,27 +68,37 @@ namespace Yvsim.AppData
                         string name = (string)Value;
                         foreach (int step in WhiteSpace()) yield return step;
                         Take(':');
-                        foreach (int step in ReadValue(depth + 1)) yield return step;
-                        if (members.ContainsKey(name)) throw Invalid("字段重复：" + name);
-                        members.Add(name, Value);
+                        FieldInfo field = null;
+                        if (target != null)
+                        {
+                            if (!names.Add(name)) throw Invalid("字段重复：" + name);
+                            foreach (var candidate in AppDataJson.Fields(target))
+                                if (candidate.Name == name) { field = candidate; break; }
+                        }
+                        else if (members.ContainsKey(name)) throw Invalid("字段重复：" + name);
+                        foreach (int step in ReadValue(depth + 1, field?.FieldType)) yield return step;
+                        if (members != null) members.Add(name, Value);
+                        else if (field != null) field.SetValue(instance, Value);
                         foreach (int step in WhiteSpace()) yield return step;
                         if (Peek() != ',') break;
                         Position++;
                     }
                 }
                 Take('}');
-                Value = members;
+                Value = instance ?? members;
             }
             else if (token == '[')
             {
                 Position++;
-                var items = new List<object>();
+                Type element = target == null ? null : target.IsArray ? target.GetElementType() : target.GetGenericArguments()[0];
+                IList items = target == null ? (IList)new List<object>()
+                    : target.IsArray ? new ArrayList() : (IList)Activator.CreateInstance(target);
                 foreach (int step in WhiteSpace()) yield return step;
                 if (Peek() != ']')
                 {
                     while (true)
                     {
-                        foreach (int step in ReadValue(depth + 1)) yield return step;
+                        foreach (int step in ReadValue(depth + 1, element)) yield return step;
                         items.Add(Value);
                         foreach (int step in WhiteSpace()) yield return step;
                         if (Peek() != ',') break;
@@ -82,7 +106,7 @@ namespace Yvsim.AppData
                     }
                 }
                 Take(']');
-                Value = items;
+                Value = items is ArrayList array ? (object)array.ToArray(element) : items;
             }
             else if (token == '"')
             {
@@ -90,7 +114,12 @@ namespace Yvsim.AppData
             }
             else if (token == 't') { Literal("true"); Value = true; }
             else if (token == 'f') { Literal("false"); Value = false; }
-            else if (token == 'n') { Literal("null"); Value = null; }
+            else if (token == 'n')
+            {
+                if (target != null && target.IsValueType) throw Invalid("值类型字段不能为 null。");
+                Literal("null");
+                Value = null;
+            }
             else
             {
                 int start = Position;
@@ -126,7 +155,35 @@ namespace Yvsim.AppData
                         if (Position - start > 128) throw Invalid("数字过长");
                     }
                 }
-                Value = new Number(json.Substring(start, Position - start));
+                string text = json.Substring(start, Position - start);
+                Value = target == null ? new Number(text) : ConvertNumber(text, target);
+            }
+        }
+
+        // 仅对已登记的类型及其声明字段创建实例。避免 Unity 原生序列化器限制 64 位枚举。
+        private static object CreateInstance(Type type)
+        {
+            if (type.IsValueType || type.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic |
+                    BindingFlags.Instance, null, Type.EmptyTypes, null) != null)
+                return Activator.CreateInstance(type, true);
+            return FormatterServices.GetUninitializedObject(type);
+        }
+
+        private static object ConvertNumber(string text, Type type)
+        {
+            Type target = type.IsEnum ? Enum.GetUnderlyingType(type) : type == typeof(char) ? typeof(ushort) : type;
+            try
+            {
+                object converted = Convert.ChangeType(text, target, CultureInfo.InvariantCulture);
+                if (converted is float single && (float.IsNaN(single) || float.IsInfinity(single))
+                    || converted is double real && (double.IsNaN(real) || double.IsInfinity(real)))
+                    throw new OverflowException();
+                if (type.IsEnum) return Enum.ToObject(type, converted);
+                return type == typeof(char) ? (object)(char)(ushort)converted : converted;
+            }
+            catch (Exception error) when (error is FormatException || error is OverflowException)
+            {
+                throw new InvalidDataException("JSON 数字超出范围或不能转换为 " + type.FullName + "。", error);
             }
         }
 
@@ -138,6 +195,17 @@ namespace Yvsim.AppData
             while (true)
             {
                 if (Position >= json.Length) throw Invalid("字符串没有结束引号");
+                int start = Position;
+                int limit = Math.Min(json.Length - start, 128 - count);
+                while (Position - start < limit && json[Position] >= 32 && json[Position] != '"' && json[Position] != '\\')
+                    Position++;
+                if (Position > start)
+                {
+                    text.Append(json, start, Position - start);
+                    count += Position - start;
+                    if (count == 128) { count = 0; yield return 0; }
+                    continue;
+                }
                 char character = json[Position++];
                 if (character == '"') break;
                 if (character < 32) throw Invalid("字符串中存在未转义的控制字符");

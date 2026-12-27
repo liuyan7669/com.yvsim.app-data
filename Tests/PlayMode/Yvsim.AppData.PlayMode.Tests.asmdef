@@ -1,0 +1,9 @@
+{
+  "name": "Yvsim.AppData.PlayMode.Tests",
+  "references": [
+    "Yvsim.AppData"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

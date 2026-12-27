@@ -4,16 +4,36 @@ using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Yvsim.AppData.Editor")]
+
 namespace Yvsim.AppData
 {
     /// <summary>检查 JSON 支持范围和实际值，并按路径恢复 null 字段。</summary>
     internal static class AppDataJson
     {
+        internal const int MaxDepth = 128;
+        private static readonly Dictionary<Type, FieldInfo[]> FieldCache = new Dictionary<Type, FieldInfo[]>();
+
+        internal static bool IsDataClass(Type type)
+        {
+            return type.IsClass && type.IsSerializable && !type.IsAbstract && !type.IsGenericType
+                && type != typeof(object) && type != typeof(string) && !type.IsArray
+                && !typeof(UnityEngine.Object).IsAssignableFrom(type) && !typeof(Delegate).IsAssignableFrom(type)
+                && !typeof(IEnumerable).IsAssignableFrom(type) && !IsSystemType(type);
+        }
+
+        private static bool IsSystemType(Type type)
+        {
+            return type.Namespace == "System" || type.Namespace?.StartsWith("System.", StringComparison.Ordinal) == true;
+        }
+
         /// <summary>检查数据类和字段类型是否在当前 JSON 数据的支持范围内。</summary>
         /// <param name="type">要检查的数据类或字段类型。</param>
         /// <param name="visited">已经检查过的类型，首次调用传入空集合，避免反复检查同一类型。</param>
-        internal static void ValidateType(Type type, HashSet<Type> visited)
+        /// <param name="path">错误信息中的字段路径。</param>
+        internal static void ValidateType(Type type, HashSet<Type> visited, string path = null)
         {
+            path = path ?? type.FullName;
             if (type == typeof(IntPtr) || type == typeof(UIntPtr))
                 throw new NotSupportedException("JSON 数据字段不支持运行时指针。");
             if (type.IsPrimitive || type.IsEnum || type == typeof(string))
@@ -28,29 +48,32 @@ namespace Yvsim.AppData
                 Type element = type.GetElementType();
                 if (element.IsArray || element.IsGenericType && element.GetGenericTypeDefinition() == typeof(List<>))
                     throw new NotSupportedException("嵌套容器请使用可序列化的数据类包裹。");
-                ValidateType(element, visited);
+                ValidateType(element, visited, path + "[]");
                 return;
             }
             if (type.IsGenericType)
             {
                 if (type.GetGenericTypeDefinition() != typeof(List<>))
-                    throw new NotSupportedException("JSON 数据泛型字段目前支持 List<T>：" + type.FullName);
+                    throw new NotSupportedException("JSON 数据泛型字段目前支持 List<T>：" + path + " (" + type.FullName + ")");
                 Type element = type.GetGenericArguments()[0];
                 if (element.IsArray || element.IsGenericType && element.GetGenericTypeDefinition() == typeof(List<>))
                     throw new NotSupportedException("嵌套容器请使用可序列化的数据类包裹。");
-                ValidateType(element, visited);
+                ValidateType(element, visited, path + "[]");
                 return;
             }
-            if (!type.IsSerializable || type.Namespace == "System"
+            if (!type.IsSerializable || IsSystemType(type) || typeof(IEnumerable).IsAssignableFrom(type) || type.IsAbstract
                 || type.IsClass && type.Namespace != null && type.Namespace.StartsWith("UnityEngine"))
-                throw new NotSupportedException("字段类型不在当前 JSON 数据支持范围：" + type.FullName);
+                throw new NotSupportedException("字段类型不在当前 JSON 数据支持范围：" + path + " (" + type.FullName + ")");
             if (!visited.Add(type))
                 return;
+            var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (FieldInfo field in Fields(type))
             {
+                if (!names.Add(field.Name))
+                    throw new NotSupportedException("继承层次中存在同名序列化字段：" + path + "." + field.Name);
                 if (field.IsDefined(typeof(SerializeReference), true))
                     throw new NotSupportedException("JSON 数据字段暂不支持 SerializeReference 多态，请使用专用的普通数据类：" + field.Name);
-                ValidateType(field.FieldType, visited);
+                ValidateType(field.FieldType, visited, path + "." + field.Name);
             }
         }
 
@@ -61,6 +84,7 @@ namespace Yvsim.AppData
         internal static IEnumerable<int> ValidateValue(object value, List<object> ancestors)
         {
             yield return 0;
+            if (ancestors.Count > MaxDepth) throw new NotSupportedException("数据嵌套层数超过 128。");
             if (value == null)
             {
                 yield break;
@@ -90,7 +114,7 @@ namespace Yvsim.AppData
                 {
                     object child = field.GetValue(value);
                     if (child != null && !field.FieldType.IsValueType && field.FieldType != typeof(string)
-                        && !field.FieldType.IsArray && !field.FieldType.IsGenericType && child.GetType() != field.FieldType)
+                        && child.GetType() != field.FieldType)
                         throw new NotSupportedException("JSON 数据字段包含派生实例，请整理为普通数据类：" + field.Name);
                     foreach (int step in ValidateValue(child, ancestors)) yield return step;
                 }
@@ -156,8 +180,10 @@ namespace Yvsim.AppData
         /// <summary>列出当前数据类及基类中需要进行JSON 数据检查的实例字段。</summary>
         /// <param name="type">需要列出字段的数据类型。</param>
         /// <returns>public 或带序列化标记的字段，排除 readonly 和带 NonSerialized 的字段；SerializeReference 留给类型检查明确拒绝。</returns>
-        internal static IEnumerable<FieldInfo> Fields(Type type)
+        internal static FieldInfo[] Fields(Type type)
         {
+            if (FieldCache.TryGetValue(type, out var cached)) return cached;
+            var fields = new List<FieldInfo>();
             for (Type current = type; current != null && current != typeof(object); current = current.BaseType)
             {
                 foreach (FieldInfo field in current.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
@@ -165,9 +191,10 @@ namespace Yvsim.AppData
                     if (!field.IsInitOnly && !field.IsNotSerialized
                         && (field.IsPublic || field.IsDefined(typeof(SerializeField), true)
                             || field.IsDefined(typeof(SerializeReference), true)))
-                        yield return field;
+                        fields.Add(field);
                 }
             }
+            return FieldCache[type] = fields.ToArray();
         }
     }
 }

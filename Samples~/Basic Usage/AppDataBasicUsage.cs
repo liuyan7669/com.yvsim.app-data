@@ -4,159 +4,202 @@ using UnityEngine.UI;
 
 namespace Yvsim.AppData.Samples
 {
-    /// <summary>每个按钮直接演示一个用法；AppData 单独放在另一个物体上。</summary>
+    /// <summary>通过场景按钮演示存取、移除、快照和取消。快照只保存在示例内存中。</summary>
     public sealed class AppDataBasicUsage : MonoBehaviour
     {
-        [Tooltip("显示两类数据当前的字段值。")]
+        [Tooltip("显示当前类型数量和两类数据的实际内容。")]
         [SerializeField] private Text dataText;
-        [Tooltip("显示刚刚执行了什么操作。")]
+        [Tooltip("显示最近操作、分帧进度或失败原因。")]
         [SerializeField] private Text resultText;
-        [Tooltip("显示同步或分帧导出的 JSON 字符串，不写入文件。")]
+        [Tooltip("显示最近一次成功导出的完整或单类型 JSON。")]
         [SerializeField] private Text jsonText;
-        [Tooltip("按钮区域；分帧导出或还原期间暂时禁用，避免中途修改数据或重复操作。")]
+        [Tooltip("转换期间禁用数据操作，取消按钮独立于此区域。")]
         [SerializeField] private CanvasGroup buttons;
+        [Tooltip("只在示例自己的分帧操作尚未完成时可用。")]
+        [SerializeField] private Button cancelButton;
+
         private string json;
+        private string quizJson;
+        private AppDataJsonOperation pending;
 
         private void Start()
         {
+            if (!AppData.IsInitialized)
+            {
+                buttons.interactable = false;
+                resultText.text = "请在场景中启用 AppData。";
+                return;
+            }
             SetData();
         }
 
-        /// <summary>Set 存入两类初始数据，已有同类型数据时整体替换。</summary>
         public void SetData()
         {
             AppData.Set(new QuizData());
             AppData.Set(new EquipmentData());
-            ShowState("Set：已存入两类初始数据。");
+            ShowState("已存入两类初始数据。");
         }
 
-        /// <summary>Contains 只检查有没有这类数据，不创建或修改数据。</summary>
         public void CheckData()
         {
-            bool quizExists = AppData.Contains<QuizData>();
-            bool equipmentExists = AppData.Contains<EquipmentData>();
-            ShowState($"Contains：QuizData = {quizExists}，EquipmentData = {equipmentExists}");
+            ShowState($"Contains    QuizData = {AppData.Contains<QuizData>()}    EquipmentData = {AppData.Contains<EquipmentData>()}");
         }
 
-        /// <summary>Get 取得当前对象，直接修改字段，不需要再次 Set。</summary>
+        public void TryRead()
+        {
+            ShowState(AppData.TryGet<QuizData>(out var quiz)
+                ? $"TryGet 成功，答对 {quiz.correctAnswerCount} 题。" : "TryGet 返回 false，未创建数据。");
+        }
+
+        public void CreateQuiz()
+        {
+            bool existed = AppData.Contains<QuizData>();
+            AppData.GetOrCreate<QuizData>();
+            ShowState(existed ? "复用原有答题数据。" : "已创建默认答题数据。");
+        }
+
         public void ModifyData()
         {
-            QuizData quiz = AppData.Get<QuizData>();
+            if (!AppData.TryGet<QuizData>(out var quiz) || !AppData.Contains<EquipmentData>())
+            {
+                ShowState("缺少数据，请先点击 Set。");
+                return;
+            }
             quiz.correctAnswerCount = Mathf.Min(quiz.questionCount, quiz.correctAnswerCount + 1);
             EquipmentData equipment = AppData.Get<EquipmentData>();
             equipment.inspectionCompleted = true;
             equipment.listint.Add(equipment.listint.Count + 1);
             equipment.liststring.Add("新设备");
             equipment.listQuizData.Add(new QuizData { questionCount = 5, correctAnswerCount = 2 });
-            ShowState("Get：修改字段，并向三种 List 各添加一项。");
+            ShowState("已通过原对象修改答题数据和三种列表。");
         }
 
-        /// <summary>Set 传入一个新对象，整体替换 QuizData，EquipmentData 不变。</summary>
         public void ReplaceData()
         {
             AppData.Set(new QuizData { questionCount = 20, correctAnswerCount = 10 });
-            ShowState("Set：用新对象替换答题数据，总题数 20，答对 10。");
+            ShowState("已整体替换答题数据，设备数据保持原状。");
         }
 
-        /// <summary>Reset 指定类型，只重置答题数据。</summary>
         public void ResetQuiz()
         {
             AppData.Reset<QuizData>();
-            ShowState("Reset<QuizData>：答题数据恢复初始值，设备数据不变。");
+            ShowState("仅重置已有的答题数据。");
         }
 
-        /// <summary>ResetAll 重置全部已存入的数据。</summary>
         public void ResetAll()
         {
             AppData.ResetAll();
-            ShowState("ResetAll：两类数据都恢复初始值。");
+            ShowState("已重置全部已存类型。");
         }
 
-        /// <summary>ToJson 导出当前数据，字符串只放在本示例内存中。</summary>
+        public void RemoveQuiz()
+        {
+            ShowState(AppData.Remove<QuizData>() ? "已移除答题数据。" : "没有可移除的答题数据。");
+        }
+
+        public void ClearData()
+        {
+            AppData.Clear();
+            ShowState("已移除所有类型，示例保留导出的 JSON。点击 Set 后可以还原。");
+        }
+
         public void ExportJson()
         {
-            json = AppData.ToJson();
-            jsonText.text = json;
-            ShowState("ToJson：已记录当前数据；继续修改，再点 FromJson 可还原。");
+            jsonText.text = json = AppData.ToJson();
+            ShowState("已导出全部已存类型。");
         }
 
-        /// <summary>ToJsonAsync 返回操作对象，协程可等待它完成。</summary>
-        public void ExportJsonAsync()
+        public void ExportQuiz()
         {
-            StartCoroutine(ExportInFrames());
+            if (!AppData.Contains<QuizData>()) { ShowState("请先创建答题数据。"); return; }
+            jsonText.text = quizJson = AppData.ToJson<QuizData>();
+            ShowState("已单独导出 QuizData，保留之前的全量快照。");
         }
 
-        private IEnumerator ExportInFrames()
+        public void ImportQuiz()
         {
-            buttons.interactable = false;
-            // 每批最多 32 份小工作，两批相隔 1 帧。大 List 的元素和长文本也会分批。
-            AppDataJsonOperation operation = AppData.ToJsonAsync(frameInterval: 1, chunkSize: 32);
-            while (!operation.IsDone)
-            {
-                resultText.text = $"ToJsonAsync：正在导出 {operation.Progress:P0}，请等待。";
-                yield return null;
-            }
-            // 不需要显示进度时，上面的循环可以直接换成 yield return operation。
-            buttons.interactable = true;
-            if (operation.Error != null)
-            {
-                resultText.text = "导出失败：" + operation.Error.Message;
-                yield break;
-            }
-            json = operation.Json;
-            jsonText.text = json;
-            ShowState("ToJsonAsync：分帧导出完成，可用 FromJson 还原。");
+            if (quizJson == null) { ShowState("请先单独导出 QuizData。"); return; }
+            if (!AppData.Contains<QuizData>()) { ShowState("请先点击 GetOrCreate。"); return; }
+            AppData.FromJson<QuizData>(quizJson);
+            jsonText.text = quizJson;
+            ShowState("已单独还原 QuizData，其他类型保持原状。");
         }
 
-        /// <summary>FromJson 用之前导出的字符串还原数据，成功后重新 Get。</summary>
+        private bool CanImport()
+        {
+            if (json == null) { ShowState("请先导出全部数据。"); return false; }
+            return true;
+        }
+
         public void ImportJson()
         {
-            if (string.IsNullOrEmpty(json))
-            {
-                resultText.text = "请先点击 ToJson 或 ToJsonAsync，生成一份 JSON。";
-                return;
-            }
-            AppData.FromJson(json);
-            ShowState("FromJson：已还原为上次导出 JSON 时的数据。");
+            if (!CanImport()) return;
+            try { AppData.FromJson(json); }
+            catch (System.IO.InvalidDataException error) { ShowState(error.Message); return; }
+            jsonText.text = json;
+            ShowState("已按全量快照合并还原。");
         }
 
-        /// <summary>FromJsonAsync 分帧还原，等待成功后重新 Get 更新画面。</summary>
+        // 示例刻意使用很小的批次，方便观察进度与主动取消。业务中可直接使用默认参数。
+        public void ExportJsonAsync() => Watch(AppData.ToJsonAsync(captureSnapshot: true, frameInterval: 3, chunkSize: 1), true);
+
         public void ImportJsonAsync()
         {
-            if (string.IsNullOrEmpty(json))
-            {
-                resultText.text = "请先点击 ToJson 或 ToJsonAsync，生成一份 JSON。";
-                return;
-            }
-            StartCoroutine(ImportInFrames());
+            if (CanImport()) Watch(AppData.FromJsonAsync(json, 2, 2), false);
         }
 
-        private IEnumerator ImportInFrames()
+        private void Watch(AppDataJsonOperation operation, bool exporting)
         {
+            pending = operation;
             buttons.interactable = false;
-            resultText.text = "FromJsonAsync：正在还原，完成前保留原数据。";
-            // 与导出的参数含义相同：两批相隔 1 帧，每批最多执行 32 份小工作。
-            AppDataJsonOperation operation = AppData.FromJsonAsync(json, frameInterval: 1, chunkSize: 32);
-            yield return operation;
-            buttons.interactable = true;
-            if (operation.Error != null)
-            {
-                resultText.text = "还原失败：" + operation.Error.Message;
-                yield break;
-            }
-            ShowState("FromJsonAsync：分帧还原完成，已重新 Get 当前数据。");
+            if (cancelButton) cancelButton.interactable = true;
+            StartCoroutine(WaitForResult(operation, exporting));
         }
 
-        // 以下只负责更新场景文字，与 AppData 的使用无关。
+        private IEnumerator WaitForResult(AppDataJsonOperation operation, bool exporting)
+        {
+            while (!operation.IsDone)
+            {
+                resultText.text = $"{(exporting ? "导出" : "还原")}中    {operation.Progress:P0}    IsBusy = {AppData.IsBusy}";
+                yield return null;
+            }
+            if (pending != operation) yield break;
+            Unlock();
+            if (operation.Error != null) { ShowState(operation.Error.Message); yield break; }
+            if (exporting) json = operation.Json;
+            jsonText.text = json;
+            ShowState(exporting ? "分帧导出完成。" : "分帧还原完成。");
+        }
+
+        public void CancelOperation()
+        {
+            pending?.Cancel();
+        }
+
+        private void OnDisable()
+        {
+            if (pending == null) return;
+            pending.Cancel();
+            Unlock();
+        }
+
+        private void Unlock()
+        {
+            pending = null;
+            if (buttons) buttons.interactable = true;
+            if (cancelButton) cancelButton.interactable = false;
+        }
+
         private void ShowState(string message)
         {
-            QuizData quiz = AppData.Get<QuizData>();
-            EquipmentData equipment = AppData.Get<EquipmentData>();
-            dataText.fontSize = 18;
-            dataText.text = $"QuizData：题目总数 {quiz.questionCount}，答对 {quiz.correctAnswerCount}\n"
-                + $"EquipmentData：{equipment.equipmentName}，检查完成 {equipment.inspectionCompleted}\n"
-                + $"List<int>：{string.Join(", ", equipment.listint)}；List<string>：{string.Join(", ", equipment.liststring)}\n"
-                + $"List<QuizData>（答对/总数）：{string.Join(", ", equipment.listQuizData.ConvertAll(item => item.correctAnswerCount + "/" + item.questionCount))}";
+            var quiz = AppData.Get<QuizData>();
+            var equipment = AppData.Get<EquipmentData>();
+            dataText.text = $"Count = {AppData.Count}    IsBusy = {AppData.IsBusy}\n"
+                + (quiz == null ? "QuizData：未存入\n" : $"QuizData：答对 {quiz.correctAnswerCount} / {quiz.questionCount}\n")
+                + (equipment == null ? "EquipmentData：未存入" :
+                    $"EquipmentData：{equipment.equipmentName}    检查完成 {equipment.inspectionCompleted}\n"
+                    + $"整数：{string.Join(", ", equipment.listint)}    设备：{string.Join(", ", equipment.liststring)}\n"
+                    + $"答对 / 总数：{string.Join(", ", equipment.listQuizData.ConvertAll(item => item.correctAnswerCount + "/" + item.questionCount))}");
             resultText.text = message;
         }
     }

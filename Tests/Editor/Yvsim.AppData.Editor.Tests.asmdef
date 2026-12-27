@@ -1,0 +1,15 @@
+{
+  "name": "Yvsim.AppData.Editor.Tests",
+  "references": [
+    "Yvsim.AppData",
+    "Yvsim.AppData.Editor",
+    "Yvsim.InspectorGroups.Editor",
+    "Yvsim.InspectorGroups"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ]
+}

@@ -1,9 +1,6 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using UnityEngine;
 
 namespace Yvsim.AppData
 {
@@ -11,10 +8,8 @@ namespace Yvsim.AppData
     internal sealed class AppDataJsonReader
     {
         internal List<object> Result { get; private set; }
-        private object value;
-        private int builtNodes;
 
-        internal IEnumerable<int> Read(string json, List<object> current, AppDataJsonOperation operation)
+        internal IEnumerable<int> Read(string json, List<object> current, AppDataJsonOperation operation, bool single = false)
         {
             var parser = new AppDataJsonParser(json);
             foreach (int step in parser.Read())
@@ -27,6 +22,8 @@ namespace Yvsim.AppData
                 || version.Text != "1" || !(Get(document, "entries") is List<object> entries))
                 throw new InvalidDataException("不支持的运行数据 JSON 格式。");
 
+            if (single && entries.Count != 1)
+                throw new InvalidDataException("单类型导入要求恰好包含一个匹配的条目。");
             var known = new Dictionary<string, int>();
             for (int index = 0; index < current.Count; index++)
             {
@@ -49,19 +46,13 @@ namespace Yvsim.AppData
                 AppDataJson.ValidateType(type, checkedTypes);
                 string dataJson = Get(entry, "json") as string;
                 var dataParser = new AppDataJsonParser(dataJson);
-                foreach (int step in dataParser.Read())
+                foreach (int step in dataParser.Read(type))
                 {
-                    Progress(operation, 0.2f + 0.8f * (index + 0.4f * dataParser.Position / dataJson.Length) / entries.Count);
+                    Progress(operation, 0.2f + 0.8f * (index + 0.9f * dataParser.Position / dataJson.Length) / entries.Count);
                     yield return step;
                 }
-                if (!(dataParser.Value is Dictionary<string, object>)) throw new InvalidDataException("运行数据必须是 JSON 对象：" + id);
-                builtNodes = 0;
-                foreach (int step in Build(type, dataParser.Value))
-                {
-                    Progress(operation, 0.2f + 0.8f * (index + 0.4f + 0.4f * Math.Min(1f, (float)builtNodes / dataParser.NodeCount)) / entries.Count);
-                    yield return step;
-                }
-                object restored = value;
+                object restored = dataParser.Value;
+                if (restored == null) throw new InvalidDataException("运行数据必须是 JSON 对象：" + id);
                 object paths = Get(entry, "nullPaths");
                 if (paths != null)
                 {
@@ -70,7 +61,7 @@ namespace Yvsim.AppData
                     {
                         if (!(item is string path) || string.IsNullOrEmpty(path)) throw new InvalidDataException("JSON 数据中的空值路径不合法。");
                         string[] segments = path.Split('/');
-                        if (segments.Length > 128) throw new InvalidDataException("空值路径的嵌套层数超过 128。");
+                        if (segments.Length > AppDataJson.MaxDepth) throw new InvalidDataException("空值路径的嵌套层数超过 128。");
                         AppDataJson.RestoreNullAt(restored, segments, 0);
                         yield return 0;
                     }
@@ -82,77 +73,6 @@ namespace Yvsim.AppData
                 yield return 0;
             }
             Result = replacement;
-        }
-
-        private IEnumerable<int> Build(Type type, object node)
-        {
-            builtNodes++;
-            yield return 0;
-            if (node == null)
-            {
-                if (type.IsValueType) throw new InvalidDataException("值类型字段不能为 null：" + type.FullName);
-                value = null;
-                yield break;
-            }
-            if (type == typeof(string))
-            {
-                if (!(node is string)) throw new InvalidDataException("字符串字段的 JSON 类型不匹配。");
-                value = node;
-                yield break;
-            }
-            if (type == typeof(bool))
-            {
-                if (!(node is bool)) throw new InvalidDataException("布尔字段的 JSON 类型不匹配。");
-                value = node;
-                yield break;
-            }
-            if (type.IsPrimitive || type.IsEnum)
-            {
-                if (!(node is AppDataJsonParser.Number number)) throw new InvalidDataException("数字字段的 JSON 类型不匹配：" + type.FullName);
-                Type target = type.IsEnum ? Enum.GetUnderlyingType(type) : type == typeof(char) ? typeof(ushort) : type;
-                try
-                {
-                    object converted = Convert.ChangeType(number.Text, target, CultureInfo.InvariantCulture);
-                    if (converted is float single && (float.IsNaN(single) || float.IsInfinity(single))
-                        || converted is double real && (double.IsNaN(real) || double.IsInfinity(real)))
-                        throw new OverflowException();
-                    value = type.IsEnum ? Enum.ToObject(type, converted) : type == typeof(char) ? (object)(char)(ushort)converted : converted;
-                }
-                catch (Exception error) when (error is FormatException || error is OverflowException)
-                {
-                    throw new InvalidDataException("JSON 数字超出范围或不能转换为 " + type.FullName + "。", error);
-                }
-                yield break;
-            }
-            if (type.IsArray || type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>))
-            {
-                if (!(node is List<object> items)) throw new InvalidDataException("容器字段需要 JSON 数组：" + type.FullName);
-                Type element = type.IsArray ? type.GetElementType() : type.GetGenericArguments()[0];
-                IList list = type.IsArray ? Array.CreateInstance(element, items.Count) : (IList)Activator.CreateInstance(type);
-                for (int index = 0; index < items.Count; index++)
-                {
-                    foreach (int step in Build(element, items[index])) yield return step;
-                    if (type.IsArray) list[index] = value;
-                    else list.Add(value);
-                }
-                value = list;
-                yield break;
-            }
-            if (!(node is Dictionary<string, object> members)) throw new InvalidDataException("数据对象需要 JSON 对象：" + type.FullName);
-            // 只让 Unity 创建固定的空对象，保留缺失字段的既有初始化规则及无参构造函数非必需的行为。
-            // 实际 JSON 的解析和字段填充都由上面的分步逻辑完成，不交给原生解析器一次处理。
-            object result = JsonUtility.FromJson("{}", type);
-            if (result == null) throw new InvalidDataException("无法创建数据对象：" + type.FullName);
-            foreach (var field in AppDataJson.Fields(type))
-            {
-                if (members.TryGetValue(field.Name, out object child))
-                {
-                    foreach (int step in Build(field.FieldType, child)) yield return step;
-                    field.SetValue(result, value);
-                }
-                yield return 0;
-            }
-            value = result;
         }
 
         private static object Get(Dictionary<string, object> members, string name)

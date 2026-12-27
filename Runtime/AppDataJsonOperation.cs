@@ -9,7 +9,7 @@ namespace Yvsim.AppData
         /// <summary>是否已经结束；成功、失败或容器停用都会结束。</summary>
         public bool IsDone { get; private set; }
 
-        /// <summary>参考进度，范围 0 到 1；导出按完成的数据类型推进，导入结合已读取的字符与字段处理推进，部分阶段可能暂时不变。结束时为 1，不代表成功，也不是剩余时间估算。</summary>
+        /// <summary>参考进度，范围 0 到 1；导出按类型、字段及元素估算，导入按已读取字符估算，部分阶段可能暂时不变。结束时为 1，不代表成功，也不是剩余时间估算。</summary>
         public float Progress { get; internal set; }
 
         /// <summary>导出成功后生成的 JSON；尚未结束、失败或执行导入时为 null。请先检查 Error。</summary>
@@ -20,6 +20,13 @@ namespace Yvsim.AppData
 
         /// <summary>尚未结束时继续等待，供 Unity 协程使用。</summary>
         public override bool keepWaiting { get { return !IsDone; } }
+
+        /// <summary>主动取消尚未完成的操作。取消后可立即开始新操作，再次取消没有副作用。</summary>
+        public void Cancel()
+        {
+            if (!IsDone)
+                Complete(null, new OperationCanceledException("已取消 AppData JSON 转换。"));
+        }
 
         internal AppDataJsonOperation() { }
 

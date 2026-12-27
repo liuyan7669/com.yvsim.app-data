@@ -3,6 +3,6 @@
   "rootNamespace": "Yvsim.AppData.Samples",
   "references": [
     "Yvsim.AppData",
-    "Unity.ugui"
+    "UnityEngine.UI"
   ]
 }

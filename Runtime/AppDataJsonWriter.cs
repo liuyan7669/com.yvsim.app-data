@@ -11,12 +11,14 @@ namespace Yvsim.AppData
     internal sealed class AppDataJsonWriter
     {
         internal readonly StringBuilder Output = new StringBuilder();
+        private AppDataJsonOperation progress;
         private readonly List<object> ancestors = new List<object>();
         private readonly List<string> nullPaths = new List<string>();
 
         internal IEnumerable<int> Write(List<object> values, AppDataJsonOperation operation)
         {
             Output.Append("{\"formatVersion\":1,\"entries\":[");
+            progress = operation;
             var ids = new HashSet<string>();
             var checkedTypes = new HashSet<Type>();
             for (int index = 0; index < values.Count; index++)
@@ -38,7 +40,7 @@ namespace Yvsim.AppData
                 Output.Append('"');
                 var dataJson = new JsonText(Output, true);
                 nullPaths.Clear();
-                foreach (int step in WriteValue(dataJson, value, type, "")) yield return step;
+                foreach (int step in WriteValue(dataJson, value, type, "", (float)index / values.Count, 0.95f / values.Count)) yield return step;
                 // 直接把内层 JSON 转义写入最终缓冲区，不复制整个数据类的 JSON。
                 Output.Append('"');
                 Output.Append(",\"nullPaths\":[");
@@ -49,14 +51,16 @@ namespace Yvsim.AppData
                 }
                 Output.Append("]}");
                 if (operation != null)
-                    operation.Progress = (index + 1f) / (values.Count + 1f);
+                    operation.Progress = Math.Min(0.99f, (index + 1f) / values.Count);
                 yield return 0;
             }
             Output.Append("]}");
         }
 
-        private IEnumerable<int> WriteValue(JsonText output, object value, Type declaredType, string path)
+        private IEnumerable<int> WriteValue(JsonText output, object value, Type declaredType, string path, float start, float span)
         {
+            if (ancestors.Count > AppDataJson.MaxDepth) throw new NotSupportedException("数据嵌套层数超过 128：" + path);
+            Report(start);
             yield return 0;
             if (value == null)
             {
@@ -69,7 +73,13 @@ namespace Yvsim.AppData
                 throw new NotSupportedException("JSON 数据包含派生实例：" + path);
             if (value is string text)
             {
-                foreach (int step in WriteString(output, text)) yield return step;
+                int written = 0;
+                foreach (int step in WriteString(output, text))
+                {
+                    written += 128;
+                    Report(start + span * Math.Min(1f, (float)written / Math.Max(1, text.Length)));
+                    yield return step;
+                }
                 yield break;
             }
             if (value is float single && (float.IsNaN(single) || float.IsInfinity(single))
@@ -92,30 +102,39 @@ namespace Yvsim.AppData
             {
                 output.Append('[');
                 Type element = type.IsArray ? type.GetElementType() : type.GetGenericArguments()[0];
-                for (int index = 0; index < list.Count; index++)
+                int count = list.Count;
+                for (int index = 0; index < count; index++)
                 {
                     if (index > 0) output.Append(',');
-                    string childPath = path.Length == 0 ? index.ToString() : path + "/" + index;
-                    foreach (int step in WriteValue(output, list[index], element, childPath)) yield return step;
+                    if (list.Count != count) throw new InvalidOperationException("导出期间集合长度已改变：" + path);
+                    string childPath = element.IsPrimitive || element.IsEnum ? path : path + "/" + index;
+                    foreach (int step in WriteValue(output, list[index], element, childPath, start + span * index / count, span / count)) yield return step;
                 }
+                if (list.Count != count) throw new InvalidOperationException("导出期间集合长度已改变：" + path);
                 output.Append(']');
             }
             else
             {
                 output.Append('{');
-                bool first = true;
-                foreach (var field in AppDataJson.Fields(type))
+                var fields = AppDataJson.Fields(type);
+                for (int i = 0; i < fields.Length; i++)
                 {
-                    if (!first) output.Append(',');
-                    first = false;
+                    var field = fields[i];
+                    if (i != 0) output.Append(',');
                     foreach (int step in WriteString(output, field.Name)) yield return step;
                     output.Append(':');
                     string childPath = path.Length == 0 ? field.Name : path + "/" + field.Name;
-                    foreach (int step in WriteValue(output, field.GetValue(value), field.FieldType, childPath)) yield return step;
+                    foreach (int step in WriteValue(output, field.GetValue(value), field.FieldType, childPath, start + span * i / fields.Length, span / fields.Length)) yield return step;
                 }
                 output.Append('}');
             }
             ancestors.RemoveAt(ancestors.Count - 1);
+        }
+
+        private void Report(float value)
+        {
+            if (progress != null && !progress.IsDone)
+                progress.Progress = Math.Max(progress.Progress, Math.Min(0.99f, value));
         }
 
         // 长文本每写入最多 128 字符就交还控制权。
@@ -125,6 +144,17 @@ namespace Yvsim.AppData
             output.Append('"');
             for (int index = 0; index < length; index++)
             {
+                int start = index;
+                int limit = Math.Min(128 - index % 128, length - index);
+                while (index - start < limit && text[index] >= 32 && text[index] != '"' &&
+                       text[index] != '\\' && !char.IsSurrogate(text[index])) index++;
+                if (index > start)
+                {
+                    output.AppendPlain(text, start, index - start);
+                    if (index % 128 == 0) yield return 0;
+                    index--;
+                    continue;
+                }
                 char character = text[index];
                 switch (character)
                 {
@@ -158,6 +188,8 @@ namespace Yvsim.AppData
                 this.buffer = buffer;
                 this.escaped = escaped;
             }
+
+            internal void AppendPlain(string text, int start, int length) => buffer.Append(text, start, length);
 
             internal void Append(string text)
             {
